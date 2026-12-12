@@ -19,28 +19,28 @@
 #define FORD_IPMA_Data             0x3D8U   // TX by OP, IPMA and LKAS user interface
 #define FORD_Personality_Data_FD1  0x3E0U   // TX by OP on bus 2, menu request: adaptive cruise off to cancel, then back on
 #define FORD_Lead_Request          0x540U   // TX by OP on bus 3 (never sent on CAN): synthetic lead for TRON alpha long
-#define FORD_MRR_Detection_017     0x130U   // RX from front radar (bus 1), replied with synthetic lead in its last slot
-#define FORD_MRR_Detection_018     0x131U   // RX from front radar (bus 1), fallback reply when 0x130's last slot is taken
+#define FORD_MRR_Detection_017     0x130U   // RX from front radar (bus 1), first 64-byte frame for synthetic lead reply
+#define FORD_MRR_Detection_021     0x134U   // RX from front radar (bus 1), last 64-byte fallback frame (0x130..0x134)
 
 // CAN bus numbers.
 #define FORD_MAIN_BUS  0U
 #define FORD_RADAR_BUS 1U
 #define FORD_CAM_BUS   2U
 
-// TRON alpha longitudinal: the synthetic lead goes in the last of the six 9-byte detections of 0x130 or 0x131.
+// TRON alpha longitudinal: the synthetic lead goes in the last of the six 9-byte detections of 0x130..0x134.
 // A detection's bytes: 0 valid (bit 0) and amplitude + 64 (bits 1-7); 1-2 range rate << 2 and two flags;
 // 3-4 range << 2 and azimuth confidence; 5-6 azimuth << 2, host clutter and non-driving target flags;
 // 7 super resolution and unnamed bits; 8 an unnamed flag (bit 0) and unused bits
 #define FORD_LEAD_SLOT 45U
 // Synthetic lead bounds in radar wire steps: range 2..120 m (0.015625 m/step), range rate -14.5..+5 m/s
-// (0.015625 m/s/step, offset -128), azimuth within +/-0.20 rad of straight ahead (0.0003834 rad/step, offset -3.1416)
+// (0.015625 m/s/step, offset -128), azimuth within +/-0.35 rad of straight ahead (0.0003834 rad/step, offset -3.1416)
 #define FORD_LEAD_MIN_RANGE 128
 #define FORD_LEAD_MAX_RANGE 7680
 #define FORD_LEAD_MIN_RANGE_RATE 7264
 #define FORD_LEAD_MAX_RANGE_RATE 8512
 #define FORD_LEAD_STILL_RANGE_RATE 8192U  // 0 m/s range rate (parked lead)
-#define FORD_LEAD_MIN_AZIMUTH 7673
-#define FORD_LEAD_MAX_AZIMUTH 8715
+#define FORD_LEAD_MIN_AZIMUTH 7282
+#define FORD_LEAD_MAX_AZIMUTH 9106
 #define FORD_LEAD_AMPLITUDE 70U  // 6 dBsm amplitude (70 - 64)
 
 static bool ford_tron_longitudinal = false;  // TRON alpha longitudinal safety variant active
@@ -51,7 +51,7 @@ static uint32_t ford_lead_azimuth = 0U;      // synthetic lead azimuth (wire ste
 static uint32_t ford_lead_ts = 0U;           // timestamp of last Lead_Request (us)
 static bool ford_pca_off = false;            // Pre-Collision Assist switched off (FcwMemStat_B_Actl == 0 in 0x18A)
 static uint32_t ford_pca_ts = 0U;            // timestamp of last ACCDATA_3 (0x18A) on bus 2 (us)
-static bool ford_lead_fallback = false;      // 0x130's last slot was occupied this cycle, so 0x131 may carry the lead
+static bool ford_lead_fallback = false;      // 0x130..0x133 last slot occupied this cycle, so next frame up to 0x134 may carry the lead
 static bool ford_acc_off_sent = false;       // TRON camera ACC cancel (0x3E0 0x81F=0) sent; restore allowed once cruise drops
 
 static uint8_t ford_get_counter(const CANPacket_t *msg) {
@@ -221,7 +221,7 @@ static void ford_put_be16(uint8_t *data, uint32_t start, uint32_t value) {
   data[start + 1U] = (uint8_t)(value & 0xFFU);
 }
 
-// TRON alpha longitudinal: reply to the front radar's 0x130 (or fallback 0x131) on bus 1 with the synthetic lead
+// TRON alpha longitudinal: reply to the front radar's 0x130 (or fallback 0x131..0x134) on bus 1 with the synthetic lead
 // placed in the last detection slot (bytes 45..53), only when the slot is empty, PCA is off, and the request is fresh
 static bool ford_reply_hook(const CANPacket_t *msg, uint8_t *data) {
   const uint32_t FORD_LEAD_REQUEST_TIMEOUT = 100000U;  // us (100 ms)
@@ -238,15 +238,17 @@ static bool ford_reply_hook(const CANPacket_t *msg, uint8_t *data) {
   // Signal: CAN_DET_VALID_LEVEL of the last detection slot (bit 0); guard length before reading byte 45
   const bool slot_empty = (GET_LEN(msg) > FORD_LEAD_SLOT) && ((msg->data[FORD_LEAD_SLOT] & 0x1U) == 0U);
 
-  // Put the synthetic lead in 0x130, or in 0x131 when 0x130's last slot is taken this cycle, never in both
-  const bool frame_017 = msg_matches(msg, FORD_MRR_Detection_017, FORD_RADAR_BUS, 64U);
-  const bool frame_018 = msg_matches(msg, FORD_MRR_Detection_018, FORD_RADAR_BUS, 64U);
-  const bool radar_frame = frame_017 || (frame_018 && ford_lead_fallback);
+  // Put the synthetic lead in the first frame of 0x130..0x134 on bus 1 whose last slot is empty, never more than once per cycle
+  const bool in_radar_range = (msg->bus == FORD_RADAR_BUS) && (GET_LEN(msg) == 64U) &&
+                              (msg->addr >= FORD_MRR_Detection_017) && (msg->addr <= FORD_MRR_Detection_021);
+  const bool frame_017 = in_radar_range && (msg->addr == FORD_MRR_Detection_017);
+  const bool radar_frame = frame_017 || (in_radar_range && ford_lead_fallback);
   if (frame_017) {
     ford_lead_fallback = !slot_empty;
-  }
-  if (frame_018) {
-    ford_lead_fallback = false;
+  } else if (in_radar_range && ford_lead_fallback) {
+    ford_lead_fallback = !slot_empty && (msg->addr < FORD_MRR_Detection_021);
+  } else {
+    // non-fallback frames leave the cycle fallback state unchanged
   }
 
   bool send_reply = false;

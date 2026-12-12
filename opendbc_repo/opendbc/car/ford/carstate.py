@@ -37,7 +37,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.pers_index = 0              # active driver profile index from Personality_Data_FD1 (0x3E0, default 0)
     self.pcm_cruise_enabled = False  # raw PCM cruise state (CcStat_D_Actl in 4/5) before MadsMainOffExt hides it
     self.pca_off = False             # Pre-Collision Assist off (FcwMemStat_B_Actl == 0 in ACCDATA_3, 0x18A)
-    self.ford_accel = 0.0            # camera predicted ACC accel request (AccPrpl_A_Pred in ACCDATA, 0x186, m/s^2)
+    self.ford_accel = 0.0            # jerk-limited camera ACC accel request from ACCDATA (0x186, m/s^2)
     self.acc_gap = 0                 # driver's ACC time-gap bars (1..4, AccTGap_D_Dsply in ACCDATA_3, 0x18A)
     self.gtw_unavailable = False     # gross train weight unavailable/faulty (GrossTrainWeight_M_Est >= 25400 kg in 0x44C)
     self.acc_set_speed = 0.0         # PCM requested ACC set speed (Veh_V_RqCcSet in EngVehicleSpThrottle2, 0x202, m/s)
@@ -149,7 +149,22 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     if self.CP.openpilotLongitudinalControl and self.CP.flags & FordFlags.TRON:
       # Pre-Collision Assist off and adaptive cruise on gate the synthetic lead
       self.pca_off = cp_cam.vl["ACCDATA_3"]["FcwMemStat_B_Actl"] == 0
-      self.ford_accel = cp_cam.vl["ACCDATA"]["AccPrpl_A_Pred"]
+      # Jerk-limited ACC acceleration request from ACCDATA (0x186, m/s^2):
+      # - when AccBrkDecel_B_Rq is 1, AccBrkTot_A_Rq is the exact jerk-limited ABS brake request;
+      # - when AccBrkDecel_B_Rq is 0 and AccPrpl_A_Rq > -4.9 (not the -5.0 m/s^2 inactive sentinel),
+      #   min(AccPrpl_A_Pred, AccPrpl_A_Rq) gives the jerk-limited PCM command while stripping F-150's +1.0 m/s^2
+      #   brake-exit offset and pre-jerk-limiter spikes;
+      # - on brake/propulsion transition frames, min(AccPrpl_A_Pred, AccBrkTot_A_Rq) avoids both spikes and measured a_ego echo.
+      acc_brk_decel = bool(cp_cam.vl["ACCDATA"]["AccBrkDecel_B_Rq"])
+      acc_brk_tot = cp_cam.vl["ACCDATA"]["AccBrkTot_A_Rq"]
+      acc_prpl_pred = cp_cam.vl["ACCDATA"]["AccPrpl_A_Pred"]
+      acc_prpl_rq = cp_cam.vl["ACCDATA"]["AccPrpl_A_Rq"]
+      if acc_brk_decel:
+        self.ford_accel = acc_brk_tot
+      elif acc_prpl_rq > -4.9:
+        self.ford_accel = min(acc_prpl_pred, acc_prpl_rq)
+      else:
+        self.ford_accel = min(acc_prpl_pred, acc_brk_tot)
       # gap setting and gross train weight validity pick the lead's tables; the camera's set-speed controller
       # tracks Veh_V_RqCcSet (EngVehicleSpThrottle2, 0x202) rather than cluster display speed (EngBrakeData, 0x165)
       self.acc_gap = int(cp_cam.vl["ACCDATA_3"]["AccTGap_D_Dsply"])

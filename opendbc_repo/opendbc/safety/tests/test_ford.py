@@ -23,14 +23,17 @@ MSG_LateralMotionControl2 = 0x3D6  # TX by OP, alternate Lateral Control message
 MSG_IPMA_Data = 0x3D8              # TX by OP, IPMA and LKAS user interface
 MSG_Personality_Data_FD1 = 0x3E0   # TX by OP on bus 2, TRON camera ACC cancel/restore
 MSG_Lead_Request = 0x540           # TX by OP on bus 3 (never sent on CAN), TRON alpha longitudinal synthetic lead
-MSG_MRR_Detection_017 = 0x130      # RX from front radar on bus 1, replied with synthetic lead in last slot
-MSG_MRR_Detection_018 = 0x131      # RX from front radar on bus 1, fallback reply when 0x130's last slot is taken
+MSG_MRR_Detection_017 = 0x130      # RX from front radar on bus 1, first 64-byte frame for synthetic lead reply
+MSG_MRR_Detection_018 = 0x131      # RX from front radar on bus 1, fallback frame 1
+MSG_MRR_Detection_019 = 0x132      # RX from front radar on bus 1, fallback frame 2
+MSG_MRR_Detection_020 = 0x133      # RX from front radar on bus 1, fallback frame 3
+MSG_MRR_Detection_021 = 0x134      # RX from front radar on bus 1, last 64-byte fallback frame
 MSG_BodyInfo_3_FD1 = 0x3B3         # RX from GWM, for CAN ignition on 16-byte (2026 F-150) cars
 
 LEAD_SLOT = 45
 LEAD_RANGE = (128, 7680)           # 2..120 m (0.015625 m/step)
 LEAD_RANGE_RATE = (7264, 8512)     # -14.5..+5 m/s (0.015625 m/s/step, offset -128)
-LEAD_AZIMUTH = (7673, 8715)        # +/-0.20 rad (0.0003834 rad/step, offset -3.1416)
+LEAD_AZIMUTH = (7282, 9106)        # +/-0.35 rad (0.0003834 rad/step, offset -3.1416)
 LEAD_REQUEST_TIMEOUT = 100000      # us (100 ms)
 PCA_TIMEOUT = 250000               # us (250 ms)
 class Buttons:
@@ -583,8 +586,8 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
     self.assertEqual(0, sent[LEAD_SLOT + 7] & 0xFE)
     self.assertEqual(0, sent[LEAD_SLOT + 8] & 0x01)
 
-    name = "MRR_Detection_017" if msg[0].addr == MSG_MRR_Detection_017 else "MRR_Detection_018"
-    n = "17" if msg[0].addr == MSG_MRR_Detection_017 else "18"
+    n = str(17 + (msg[0].addr - MSG_MRR_Detection_017))
+    name = f"MRR_Detection_0{n}"
     parser = CANParser("FORD_CADS_64", [(name, 20)], 1)
     parser.update([(0, [(reply[0].addr, sent[:64], 1)])])
     det = {k.removeprefix("CAN_").removesuffix(f"_{n}_06"): v for k, v in parser.vl[name].items() if k.endswith(f"_{n}_06")}
@@ -612,7 +615,7 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
 
   def test_lead_physical_request(self):
     lead_packer = common.CANPackerSafety("ford_lincoln_base_pt_tron_generated")
-    for rng, range_rate, azimuth in ((2, -14.5, -0.1995), (120, 5, 0.1995), (40, -1, 0.02)):
+    for rng, range_rate, azimuth in ((2, -14.5, -0.349), (120, 5, 0.349), (40, -1, 0.02)):
       values = {"Lead_Range": rng, "Lead_RangeRate": range_rate, "Lead_Azimuth": azimuth}
       msg = lead_packer.make_can_msg_safety("Lead_Request", 3, values)
       self.assertTrue(self._tx(msg))
@@ -708,28 +711,34 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
 
   def test_lead_slot_taken(self):
     self._lead_ready()
-    for addr in (MSG_MRR_Detection_017, MSG_MRR_Detection_018):
+    for addr in range(MSG_MRR_Detection_017, MSG_MRR_Detection_021 + 1):
       msg = self._radar_msg(addr, slot_taken=True)
       msg[0].data[LEAD_SLOT] = 0x01
       self.assertFalse(self._reply(msg)[0])
 
   def test_lead_fallback(self):
     self._lead_ready()
+    addrs = tuple(range(MSG_MRR_Detection_017, MSG_MRR_Detection_021 + 1))
 
-    def r17(taken=False):
-      return self._reply(self._radar_msg(MSG_MRR_Detection_017, slot_taken=taken))[0]
+    def reply_at(addr, taken=False):
+      return self._reply(self._radar_msg(addr, slot_taken=taken))[0]
 
-    def r18(taken=False):
-      return self._reply(self._radar_msg(MSG_MRR_Detection_018, slot_taken=taken))[0]
-
-    self.assertEqual((True, False), (r17(), r18()))
-    self.assertEqual((False, True, False), (r17(True), r18(), r18()))
-    msg = self._radar_msg(MSG_MRR_Detection_018)
-    self._reply(self._radar_msg(MSG_MRR_Detection_017, slot_taken=True))
+    # When 0x130 has an empty slot, none of 0x131..0x134 reply
+    self.assertEqual((True, False, False, False, False), tuple(reply_at(a) for a in addrs))
+    # Fallback cascades 0x130 -> ... -> first empty frame, and never replies twice in one cycle
+    for empty_idx, empty_addr in enumerate(addrs):
+      results = [reply_at(a, taken=(i < empty_idx)) for i, a in enumerate(addrs)]
+      expected = [i == empty_idx for i in range(len(addrs))]
+      self.assertEqual(expected, results, f"empty_addr={empty_addr:#x}")
+    # Verify payload integrity on a deep fallback (0x134)
+    for a in addrs[:-1]:
+      self.assertFalse(reply_at(a, taken=True))
+    msg = self._radar_msg(MSG_MRR_Detection_021)
     self._assert_lead_reply(msg, *self._reply(msg))
-    self.assertEqual((False, False), (r17(True), r18(True)))
-    self.assertFalse(r18())
-    self.assertEqual((False, True, True, False), (r17(True), r18(), r17(), r18()))
+    # When all 0x130..0x134 slots are taken, none reply and a stray 0x131..0x134 without a fresh 0x130 does not reply
+    self.assertEqual([False] * len(addrs), [reply_at(a, taken=True) for a in addrs])
+    for a in addrs[1:]:
+      self.assertFalse(reply_at(a))
 
   def test_lead_reply_frames(self):
     self._lead_ready()

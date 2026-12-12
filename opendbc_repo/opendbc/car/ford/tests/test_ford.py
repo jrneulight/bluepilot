@@ -251,3 +251,34 @@ class TestFordTronLongitudinal(unittest.TestCase):
         CS_out2, _ = CI.update([(120_000_000, frames_pca_on)])
         self.assertTrue(CS_out2.longitudinalLost)
         self.assertTrue(CS_out2.carNotReady)
+
+  def test_tron_ford_accel_composite(self):
+    from opendbc.can import CANPacker
+    from opendbc.car import Bus
+    from opendbc.car.can_definitions import CanData
+    from opendbc.car.ford.values import DBC
+
+    CI = self._make_ci(CAR.FORD_MAVERICK_MK1_5, alpha_long=True)
+    packer = CANPacker(DBC[CAR.FORD_MAVERICK_MK1_5][Bus.pt])
+
+    # ABS braking active (AccBrkDecel_B_Rq=1): use AccBrkTot_A_Rq even if AccPrpl_A_Pred spikes pre-jerk-limiter
+    frames_brk = [CanData(*packer.make_can_msg("ACCDATA", 2, {
+      "AccBrkDecel_B_Rq": 1, "AccBrkTot_A_Rq": -1.17, "AccPrpl_A_Pred": 2.15, "AccPrpl_A_Rq": -5.0,
+    }))]
+    for i in range(2):  # first update registers ACCDATA lazily on Bus.cam parser
+      CI.update([((i + 1) * 10_000_000, frames_brk)])
+    self.assertAlmostEqual(CI.CS.ford_accel, -1.17, delta=0.02)
+
+    # Propulsion active (AccBrkDecel_B_Rq=0, AccPrpl_A_Rq > -4.9): min(AccPrpl_A_Pred, AccPrpl_A_Rq) strips F-150 +1.0 offset
+    frames_prpl_f150 = [CanData(*packer.make_can_msg("ACCDATA", 2, {
+      "AccBrkDecel_B_Rq": 0, "AccBrkTot_A_Rq": 0.1, "AccPrpl_A_Pred": 0.2, "AccPrpl_A_Rq": 1.2,
+    }))]
+    CI.update([(30_000_000, frames_prpl_f150)])
+    self.assertAlmostEqual(CI.CS.ford_accel, 0.2, delta=0.02)
+
+    # Transition frame (AccBrkDecel_B_Rq=0, AccPrpl_A_Rq=-5.0): min(AccPrpl_A_Pred, AccBrkTot_A_Rq)
+    frames_trans = [CanData(*packer.make_can_msg("ACCDATA", 2, {
+      "AccBrkDecel_B_Rq": 0, "AccBrkTot_A_Rq": 0.75, "AccPrpl_A_Pred": 0.0, "AccPrpl_A_Rq": -5.0,
+    }))]
+    CI.update([(40_000_000, frames_trans)])
+    self.assertAlmostEqual(CI.CS.ford_accel, 0.0, delta=0.02)
