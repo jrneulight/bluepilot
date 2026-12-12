@@ -2,6 +2,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
+from opendbc.car.ford.lead import FOLLOW_TABLE
 from opendbc.car.ford.values import DBC, CarControllerParams, FordFlags
 from opendbc.car.interfaces import CarStateBase
 
@@ -30,11 +31,16 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
     self.distance_button = 0
     self.lc_button = 0
-    # TRON camera-side ACC cancel state
+    # TRON camera-side ACC cancel and alpha longitudinal state
     self.acc_adaptive = False        # camera adaptive cruise enabled (AccMemEnbl_B_RqDrv == 1 in ACCDATA_3, 0x18A)
     self.iacc_on = False             # Intelligent ACC active (IaccLamp_D_Rq == 1 in ACCDATA_3, 0x18A)
     self.pers_index = 0              # active driver profile index from Personality_Data_FD1 (0x3E0, default 0)
     self.pcm_cruise_enabled = False  # raw PCM cruise state (CcStat_D_Actl in 4/5) before MadsMainOffExt hides it
+    self.pca_off = False             # Pre-Collision Assist off (FcwMemStat_B_Actl == 0 in ACCDATA_3, 0x18A)
+    self.ford_accel = 0.0            # camera predicted ACC accel request (AccPrpl_A_Pred in ACCDATA, 0x186, m/s^2)
+    self.acc_gap = 0                 # driver's ACC time-gap bars (1..4, AccTGap_D_Dsply in ACCDATA_3, 0x18A)
+    self.gtw_unavailable = False     # gross train weight unavailable/faulty (GrossTrainWeight_M_Est >= 25400 kg in 0x44C)
+    self.acc_set_speed = 0.0         # PCM requested ACC set speed (Veh_V_RqCcSet in EngVehicleSpThrottle2, 0x202, m/s)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -140,6 +146,21 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Stock values from IPMA so that we can retain some stock functionality
     self.acc_tja_status_stock_values = cp_cam.vl["ACCDATA_3"]
     self.lkas_status_stock_values = cp_cam.vl["IPMA_Data"]
+    if self.CP.openpilotLongitudinalControl and self.CP.flags & FordFlags.TRON:
+      # Pre-Collision Assist off and adaptive cruise on gate the synthetic lead
+      self.pca_off = cp_cam.vl["ACCDATA_3"]["FcwMemStat_B_Actl"] == 0
+      self.ford_accel = cp_cam.vl["ACCDATA"]["AccPrpl_A_Pred"]
+      # gap setting and gross train weight validity pick the lead's tables; the camera's set-speed controller
+      # tracks Veh_V_RqCcSet (EngVehicleSpThrottle2, 0x202) rather than cluster display speed (EngBrakeData, 0x165)
+      self.acc_gap = int(cp_cam.vl["ACCDATA_3"]["AccTGap_D_Dsply"])
+      self.gtw_unavailable = cp.vl["PowertrainData_9"]["GrossTrainWeight_M_Est"] >= 25400  # 25400=NoDataExists, 25500=Faulty (kg)
+      rq_set_kph = cp.vl["EngVehicleSpThrottle2"]["Veh_V_RqCcSet"]  # PCM requested ACC set speed (kph, 0.5 kph/bit)
+      self.acc_set_speed = rq_set_kph * CV.KPH_TO_MS if 0.0 < rq_set_kph < 255.0 else ret.cruiseState.speed  # m/s, fallback to display set speed
+      # a hold isn't a cruise standstill: openpilot pulls away by moving its lead off, not with a resume press
+      ret.cruiseState.standstill = False
+      # openpilot can't drive the truck with Pre-Collision Assist on or without a gap setting, so it doesn't engage
+      # (nor below BIRTH_SPEED with no lead kept: CarInterface.update)
+      ret.carNotReady = not self.pca_off or self.acc_gap not in FOLLOW_TABLE
 
     MadsCarState.update_mads(self, ret, can_parsers)
     self.bp.update(ret, ret_sp, cp, cp_cam)  # BluePilot (bp-full): cruise buttons, posted limit, hybrid values
@@ -159,7 +180,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       pt_messages += CarStateExt.alt_steer_angle_messages()
     if CP.flags & FordFlags.TRON:  # TRON: 0x3E0 profile index (optional, 1 Hz on some trucks) for camera ACC cancel
       pt_messages.append(("Personality_Data_FD1", float('nan')))
+      if CP.openpilotLongitudinalControl:  # alpha long also reads gross train weight (0x44C, 1 Hz) and ACC set speed (0x202, 50 Hz)
+        pt_messages += [("PowertrainData_9", float('nan')), ("EngVehicleSpThrottle2", float('nan'))]
+    pt_parser = CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).main)
+    if 0x202 in pt_parser.message_states:
+      # TRON 0x202 (EngVehicleSpThrottle2) uses SecOC bytes 8-15 instead of legacy DBC counter/checksum (matches ford.h)
+      pt_parser.message_states[0x202].ignore_counter = True
+      pt_parser.message_states[0x202].ignore_checksum = True
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).main),
+      Bus.pt: pt_parser,
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, CanBus(CP).camera),
     }
