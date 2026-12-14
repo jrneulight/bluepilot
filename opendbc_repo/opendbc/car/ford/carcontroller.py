@@ -3,7 +3,7 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, apply_hysteresis, structs
 from opendbc.car.ford import fordcan
-from opendbc.car.ford.lead import FOLLOW_TABLE, LOW_SPEED, LostLead, lead_azimuth, lead_holds, lead_request, ramp_set_speed
+from opendbc.car.ford.lead import STOP_FLARE_SPEED, TIME_GAP, LostLead, arc_range, lead_azimuth, lead_holds, lead_request, ramp_set_speed
 from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR
 from opendbc.car.interfaces import CarControllerBase, V_CRUISE_MAX
 from opendbc.bluepilot_lateral.hosts.sunnypilot.lateral import BluePilotLateral  # BluePilot
@@ -18,14 +18,6 @@ VisualAlert = structs.CarControl.HUDControl.VisualAlert
 # TRON ACC cancel via Personality_Data_FD1 (0x3E0, feature 0x81F): restore window once PCM cruise drops
 ACC_RESTORE_MIN_FRAMES = round(0.20 / DT_CTRL)  # 0.20 s minimum so 0x18A's ~43 ms lag cannot cut restore short
 ACC_RESTORE_MAX_FRAMES = round(1.00 / DT_CTRL)  # 1.00 s cap on restore retries if camera does not ack
-
-# TRON unibody platforms whose camera ACC calibration zeroes the low-speed distance-margin offset table
-# (Maverick, Bronco Sport, Mustang); body-on-frame platforms (F-150, Expedition, Super Duty) keep the offset
-NO_DISTANCE_MARGIN_CARS = {
-  CAR.FORD_MAVERICK_MK1_5,
-  CAR.FORD_BRONCO_SPORT_MK1_5,
-  CAR.FORD_MUSTANG_MK7,
-}
 
 # TRON radar mounting orientation sign for curved-path lead_azimuth: -1 puts positive radar azimuth to the right
 # (F-150, Bronco Sport, Mach-E), +1 puts positive azimuth to the left (Maverick, Explorer, Expedition, Super Duty,
@@ -85,6 +77,7 @@ class CarController(CarControllerBase):
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
     self.lead = None
+    self.lead_azimuth: float | None = None  # slew-limited curved-path target azimuth (rad)
     self.lost_lead = LostLead()
     self.lost_lead_cancel = False
     self.engaged_last = False
@@ -237,7 +230,7 @@ class CarController(CarControllerBase):
     pcm_engaged = getattr(CS, "pcm_cruise_enabled", CS.out.cruiseState.enabled)  # raw PCM cruise state (0x165)
     engaged = CC.enabled and CS.out.cruiseState.enabled and not CS.out.brakePressed
     # engaging slow behind a kept lead farther than the following gap for it: a new one is born in its place
-    if engaged and not self.engaged_last and CS.out.vEgo < LOW_SPEED and not lead_holds(self.lead, CS.out.vEgo, CS.acc_gap):
+    if engaged and not self.engaged_last and CS.out.vEgo < STOP_FLARE_SPEED and not lead_holds(self.lead, CS.out.vEgo, CS.acc_gap):
       self.lead = None
     self.engaged_last = engaged
     # use PCM's requested set speed (EngVehicleSpThrottle2, 0x202) to match the camera's set-speed controller (m/s)
@@ -245,15 +238,18 @@ class CarController(CarControllerBase):
     # mirror the camera's 0.1562 m/s^2 downward set-speed ramp so slowing from above set speed closes the lead
     self.v_cruise_ramp = ramp_set_speed(self.v_cruise_ramp, CS.out.vEgo, v_set, engaged, not CC.longActive)
     v_cruise = max(v_set, self.v_cruise_ramp)  # effective camera set speed (m/s)
+    orient = RADAR_AZIMUTH_ORIENT.get(self.CP.carFingerprint, 0)  # platform radar azimuth sign (-1, +1, or 0 fallback)
     if pcm_engaged and not engaged:  # stock ACC active without openpilot: suppress 0x540; keep lead briefly for engage handoff
       self.stock_acc_frames += 1
       if CS.out.brakePressed or CC.cruiseControl.cancel or self.stock_acc_frames > 5:  # brake, cancel, or >50 ms stock ACC: drop lead
         self.lead = None
-    else:  # openpilot engaged or PCM ACC off: compute lead request normally
+    else:  # openpilot engaged or PCM ACC off: compute lead request with analytic inverse + closed-loop ford_accel trim
       self.stock_acc_frames = 0
-      if CS.pca_off and CS.acc_adaptive and CS.acc_gap in FOLLOW_TABLE and not self.lost_lead_cancel:
-        lead = lead_request(CC.actuators.accel, CS.out.vEgo, v_cruise, self.lead, CS.acc_gap, CS.gtw_unavailable,
-                            not CC.longActive, engaged, self.CP.carFingerprint not in NO_DISTANCE_MARGIN_CARS)
+      if CS.pca_off and CS.acc_adaptive and CS.acc_gap in TIME_GAP and not self.lost_lead_cancel:
+        lead = lead_request(CC.actuators.accel, CS.out.vEgo, v_cruise, self.lead, CS.acc_gap, not CC.longActive, engaged,
+                            CS.ford_accel)
+      if lead is not None:  # pull range inward on tight bends so azimuth stays within MAX_AZIMUTH (0.32 rad)
+        lead = lead._replace(range=arc_range(lead.range, CS.out.vEgo, CS.out.yawRate, orient))
       self.lead = lead
 
     # cancel cruise on a lost lead or no lead (Pre-Collision Assist on, no gap setting, too slow for a new one),
@@ -264,10 +260,11 @@ class CarController(CarControllerBase):
     lost = lost or (CC.longActive and engaged and lead is None)
     self.lost_lead_cancel = (self.lost_lead_cancel or lost) and pcm_engaged
     if lead is None:  # no valid lead this frame: emit nothing on Lead_Request (0x540)
+      if self.lead is None:  # reset azimuth rate limiter only once the lead itself is cleared
+        self.lead_azimuth = None
       return []
-    orient = RADAR_AZIMUTH_ORIENT.get(self.CP.carFingerprint, 0)  # platform radar azimuth sign (-1, +1, or 0 fallback)
-    azimuth = lead_azimuth(lead.range, CS.out.vEgo, CS.out.yawRate, orient)  # curved-path target azimuth (rad)
-    return [fordcan.create_lead_request_msg(self.packer, self.CAN, lead, azimuth)]
+    self.lead_azimuth = lead_azimuth(lead.range, CS.out.vEgo, CS.out.yawRate, orient, self.lead_azimuth)  # curved-path azimuth (rad)
+    return [fordcan.create_lead_request_msg(self.packer, self.CAN, lead, self.lead_azimuth)]
 
   # ---- plain-English guide ----
   # Cancel Ford ACC via the camera (IPMA) on bus 2 using Personality_Data_FD1 (0x3E0, feature 0x81F), then restore

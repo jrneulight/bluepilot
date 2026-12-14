@@ -2,7 +2,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
-from opendbc.car.ford.lead import FOLLOW_TABLE
+from opendbc.car.ford.lead import TIME_GAP
 from opendbc.car.ford.values import DBC, CarControllerParams, FordFlags
 from opendbc.car.interfaces import CarStateBase
 
@@ -175,7 +175,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       ret.cruiseState.standstill = False
       # openpilot can't drive the truck with Pre-Collision Assist on or without a gap setting, so it doesn't engage
       # (nor below BIRTH_SPEED with no lead kept: CarInterface.update)
-      ret.carNotReady = not self.pca_off or self.acc_gap not in FOLLOW_TABLE
+      ret.carNotReady = not self.pca_off or self.acc_gap not in TIME_GAP
 
     MadsCarState.update_mads(self, ret, can_parsers)
     self.bp.update(ret, ret_sp, cp, cp_cam)  # BluePilot (bp-full): cruise buttons, posted limit, hybrid values
