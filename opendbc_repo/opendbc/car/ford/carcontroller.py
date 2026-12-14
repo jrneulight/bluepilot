@@ -88,6 +88,7 @@ class CarController(CarControllerBase):
     self.lost_lead = LostLead()
     self.lost_lead_cancel = False
     self.engaged_last = False
+    self.stock_acc_frames = 0  # 100 Hz frames PCM ACC stayed active without openpilot engaged
     self.v_cruise_ramp: float | None = None  # camera's ramped internal set speed (m/s) when v_ego > v_cruise
     self.acc_restore_mode: int | None = None  # saved 0x81F value (1=Adaptive, 2=IACC) to restore after 0x3E0 cancel
     self.acc_cancel_frames = 0   # 100 Hz frames elapsed during current 0x3E0 cancel
@@ -233,6 +234,7 @@ class CarController(CarControllerBase):
   # ---------------------------------
   def tron_lead(self, CC, CS):
     lead = None
+    pcm_engaged = getattr(CS, "pcm_cruise_enabled", CS.out.cruiseState.enabled)  # raw PCM cruise state (0x165)
     engaged = CC.enabled and CS.out.cruiseState.enabled and not CS.out.brakePressed
     # engaging slow behind a kept lead farther than the following gap for it: a new one is born in its place
     if engaged and not self.engaged_last and CS.out.vEgo < LOW_SPEED and not lead_holds(self.lead, CS.out.vEgo, CS.acc_gap):
@@ -243,17 +245,24 @@ class CarController(CarControllerBase):
     # mirror the camera's 0.1562 m/s^2 downward set-speed ramp so slowing from above set speed closes the lead
     self.v_cruise_ramp = ramp_set_speed(self.v_cruise_ramp, CS.out.vEgo, v_set, engaged, not CC.longActive)
     v_cruise = max(v_set, self.v_cruise_ramp)  # effective camera set speed (m/s)
-    if CS.pca_off and CS.acc_adaptive and CS.acc_gap in FOLLOW_TABLE and not self.lost_lead_cancel:
-      lead = lead_request(CC.actuators.accel, CS.out.vEgo, v_cruise, self.lead, CS.acc_gap, CS.gtw_unavailable,
-                          not CC.longActive, engaged, self.CP.carFingerprint not in NO_DISTANCE_MARGIN_CARS)
-    self.lead = lead
+    if pcm_engaged and not engaged:  # stock ACC active without openpilot: suppress 0x540; keep lead briefly for engage handoff
+      self.stock_acc_frames += 1
+      if CS.out.brakePressed or CC.cruiseControl.cancel or self.stock_acc_frames > 5:  # brake, cancel, or >50 ms stock ACC: drop lead
+        self.lead = None
+    else:  # openpilot engaged or PCM ACC off: compute lead request normally
+      self.stock_acc_frames = 0
+      if CS.pca_off and CS.acc_adaptive and CS.acc_gap in FOLLOW_TABLE and not self.lost_lead_cancel:
+        lead = lead_request(CC.actuators.accel, CS.out.vEgo, v_cruise, self.lead, CS.acc_gap, CS.gtw_unavailable,
+                            not CC.longActive, engaged, self.CP.carFingerprint not in NO_DISTANCE_MARGIN_CARS)
+      self.lead = lead
 
     # cancel cruise on a lost lead or no lead (Pre-Collision Assist on, no gap setting, too slow for a new one),
-    # until cruise drops off so openpilot disengages
+    # until raw PCM cruise drops off so openpilot disengages
     lost = self.lost_lead.update(lead is not None, CC.actuators.accel, CS.ford_accel, CS.out.vEgo, v_cruise,
                                  not CC.longActive)
-    lost = lost or (CC.longActive and lead is None)
-    self.lost_lead_cancel = (self.lost_lead_cancel or lost) and CS.out.cruiseState.enabled
+    # only treat a missing lead as lost control while engaged (do not trip on a normal brake disengage)
+    lost = lost or (CC.longActive and engaged and lead is None)
+    self.lost_lead_cancel = (self.lost_lead_cancel or lost) and pcm_engaged
     if lead is None:  # no valid lead this frame: emit nothing on Lead_Request (0x540)
       return []
     orient = RADAR_AZIMUTH_ORIENT.get(self.CP.carFingerprint, 0)  # platform radar azimuth sign (-1, +1, or 0 fallback)

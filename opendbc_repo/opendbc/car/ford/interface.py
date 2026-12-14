@@ -122,8 +122,9 @@ class CarInterface(CarInterfaceBase):
     assert isinstance(self.CC, CarController) and isinstance(self.CS, CarState)
     ret, ret_sp = super().update(can_packets)
     ret.longitudinalLost = self.CC.lost_lead_cancel
-    # TRON alpha longitudinal: openpilot engages below BIRTH_SPEED only with a kept lead no farther than its following gap
-    if self.CP.openpilotLongitudinalControl and self.CP.flags & FordFlags.TRON and ret.vEgo < BIRTH_SPEED and \
-       not lead_holds(self.CC.lead, ret.vEgo, self.CS.acc_gap):
+    # TRON alpha longitudinal: block low-speed entry (including on the cruise rising edge) without a held lead,
+    # without flipping carNotReady while already engaged
+    if self.CP.openpilotLongitudinalControl and self.CP.flags & FordFlags.TRON and not self.CC.engaged_last and \
+       ret.vEgo < BIRTH_SPEED and not lead_holds(self.CC.lead, ret.vEgo, self.CS.acc_gap):
       ret.carNotReady = True
     return ret, ret_sp

@@ -237,6 +237,23 @@ class TestFordTronLongitudinal(unittest.TestCase):
         else:
           self.assertAlmostEqual(az, 0.0, delta=1e-3)
 
+        # Normal brake disengage while CC.longActive is still True suppresses 0x540 without latching lost_lead_cancel
+        frames_brake = [
+          CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45, "BpedDrvAppl_D_Actl": 2})),
+          CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 0, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
+        ]
+        CI.update([(105_000_000, frames_brake)])
+        _, sends_brk = CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, 105_000_000)
+        self.assertFalse(CI.CC.lost_lead_cancel)
+        self.assertEqual([m for m in sends_brk if m[0] == 0x540], [])
+
+        # Re-engage without brake, then PCA turned on while longActive triggers lost_lead_cancel -> 0x3E0 0x81F=0
+        frames_no_brake = [
+          CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45, "BpedDrvAppl_D_Actl": 1})),
+        ]
+        CI.update([(108_000_000, frames_no_brake)])
+        CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, 108_000_000)
+
         # PCA turned on while longActive triggers lost_lead_cancel -> 0x3E0 0x81F=0 and CS.longitudinalLost
         frames_pca_on = [
           CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45})),
@@ -282,3 +299,79 @@ class TestFordTronLongitudinal(unittest.TestCase):
     }))]
     CI.update([(40_000_000, frames_trans)])
     self.assertAlmostEqual(CI.CS.ford_accel, 0.0, delta=0.02)
+
+  def test_tron_low_speed_car_not_ready_and_stock_acc_no_lead(self):
+    from opendbc.can import CANPacker
+    from opendbc.car import Bus, structs
+    from opendbc.car.can_definitions import CanData
+    from opendbc.car.ford.values import DBC
+
+    CI = self._make_ci(CAR.FORD_F_150_MK14_5, alpha_long=True)
+    packer = CANPacker(DBC[CAR.FORD_F_150_MK14_5][Bus.pt])
+
+    # Below BIRTH_SPEED with no held lead, carNotReady stays True on the cruise rising edge and stock ACC emits no 0x540
+    for idx, cruise in enumerate((3, 4), start=1):
+      frames = [
+        CanData(*packer.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": 18.0})),
+        CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": cruise, "Veh_V_DsplyCcSet": 45})),
+        CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 0, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
+      ]
+      CS_out, _ = CI.update([(idx * 10_000_000, frames)])
+      _, sends = CI.CC.update(structs.CarControl().as_reader(), structs.CarControlSP(), CI.CS, idx * 10_000_000)
+      self.assertTrue(CS_out.carNotReady)
+      if cruise == 4:
+        self.assertEqual([m for m in sends if m[0] == 0x540], [])
+
+    # Once engaged above BIRTH_SPEED and slowing below BIRTH_SPEED, carNotReady stays False while engaged
+    CC = structs.CarControl(enabled=True, longActive=True, actuators=structs.CarControl.Actuators(accel=-0.5))
+    frames_hi = [
+      CanData(*packer.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": 50.0})),
+      CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45})),
+      CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 0, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
+    ]
+    CI.update([(30_000_000, frames_hi)])
+    CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, 30_000_000)
+    frames_lo = [
+      CanData(*packer.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": 18.0})),
+      CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45})),
+      CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 0, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
+    ]
+    CI.CC.lead = None
+    CS_lo, _ = CI.update([(40_000_000, frames_lo)])
+    self.assertFalse(CS_lo.carNotReady)
+
+    # Low-speed rising edge with a held parked lead survives 1-frame CC.enabled lag and engages without lost_lead_cancel
+    CI2 = self._make_ci(CAR.FORD_F_150_MK14_5, alpha_long=True)
+    frames_park_lo = [
+      CanData(*packer.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": 18.0})),
+      CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 3, "Veh_V_DsplyCcSet": 45})),
+      CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 0, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
+    ]
+    for idx in range(1, 200):
+      CS_pre, _ = CI2.update([(idx * 10_000_000, frames_park_lo)])
+      CI2.CC.update(structs.CarControl().as_reader(), structs.CarControlSP(), CI2.CS, idx * 10_000_000)
+    self.assertIsNotNone(CI2.CC.lead)
+    self.assertFalse(CS_pre.carNotReady)
+    frames_rise = [
+      CanData(*packer.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": 18.0})),
+      CanData(*packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 4, "Veh_V_DsplyCcSet": 45})),
+      CanData(*packer.make_can_msg("ACCDATA_3", 2, {"FcwMemStat_B_Actl": 0, "AccMemEnbl_B_RqDrv": 1, "AccTGap_D_Dsply": 3})),
+    ]
+    CS_rise, _ = CI2.update([(200 * 10_000_000, frames_rise)])
+    _, sends_rise = CI2.CC.update(structs.CarControl().as_reader(), structs.CarControlSP(), CI2.CS, 200 * 10_000_000)
+    self.assertFalse(CS_rise.carNotReady)
+    self.assertEqual([m for m in sends_rise if m[0] == 0x540], [])
+    self.assertIsNotNone(CI2.CC.lead)
+    # Frame T+1: CC.enabled + longActive arrive True and take over the kept lead cleanly
+    CI2.update([(201 * 10_000_000, frames_rise)])
+    _, sends_eng = CI2.CC.update(CC.as_reader(), structs.CarControlSP(), CI2.CS, 201 * 10_000_000)
+    self.assertEqual(len([m for m in sends_eng if m[0] == 0x540]), 1)
+    self.assertFalse(CI2.CC.lost_lead_cancel)
+
+    # MadsMainOffExt masking cruiseState.enabled while pcm_cruise_enabled=True suppresses 0x540 and drops lead after 50 ms
+    CI2.CS.out.cruiseState.enabled = False
+    CI2.CS.pcm_cruise_enabled = True
+    for idx in range(202, 209):
+      _, sends_mads = CI2.CC.update(structs.CarControl().as_reader(), structs.CarControlSP(), CI2.CS, idx * 10_000_000)
+      self.assertEqual([m for m in sends_mads if m[0] == 0x540], [])
+    self.assertIsNone(CI2.CC.lead)

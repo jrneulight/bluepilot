@@ -252,9 +252,9 @@ static bool ford_reply_hook(const CANPacket_t *msg, uint8_t *data) {
   }
 
   bool send_reply = false;
-  // Without controls_allowed, allow only a non-closing (parked) lead; with controls_allowed, keep replying while gas is
-  // pressed (the driver's gas pedal overrides stock ACC)
-  const bool parked = ford_lead_range_rate >= FORD_LEAD_STILL_RANGE_RATE;
+  // Without controls_allowed, allow a non-closing (parked) lead only while stock ACC is off so no target is
+  // injected into live stock ACC; with controls_allowed, keep replying while gas is pressed (gas overrides ACC)
+  const bool parked = !cruise_engaged_prev && (ford_lead_range_rate >= FORD_LEAD_STILL_RANGE_RATE);
   const bool lead_allowed = (controls_allowed || parked) && ford_tron_longitudinal && ford_pca_off &&
                             ford_lead_valid && slot_empty &&
                             ford_lead_in_bounds(ford_lead_range, ford_lead_range_rate, ford_lead_azimuth);

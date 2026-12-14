@@ -768,6 +768,11 @@ class TestFordCANFDTronLongitudinalSafety(TestFordCANFDTronSafety):
         self.safety.set_controls_allowed(False)
         self.assertTrue(self._tx(self._lead_request_msg(*lead)))
         self.assertEqual(range_rate >= 8192, self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
+        # Never inject even a parked lead while stock ACC is active without controls_allowed
+        self.assertTrue(self._rx(self._pcm_status_msg(True)))
+        self.safety.set_controls_allowed(False)
+        self.assertFalse(self._reply(self._radar_msg(MSG_MRR_Detection_017))[0])
+        self.assertTrue(self._rx(self._pcm_status_msg(False)))
         self.safety.set_controls_allowed(True)
         msg = self._radar_msg(MSG_MRR_Detection_017)
         self._assert_lead_reply(msg, *self._reply(msg), lead=lead)
